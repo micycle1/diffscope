@@ -668,6 +668,8 @@
       autocomplete="off"
     />
     <button class="btn" id="load-btn" onclick="loadDiff()">Load Diff</button>
+    <button class="btn-sm" id="open-btn" onclick="document.getElementById('diff-file-input').click()">Open diff</button>
+    <input type="file" id="diff-file-input" accept=".diff,.patch,.txt" hidden onchange="loadLocalDiff(this)" />
   </div>
   <div class="example-links">
     <span class="example-label">Examples:</span>
@@ -694,7 +696,7 @@
       <button class="btn-sm" id="btn-all" onclick="selectAllVisible()" title="Select all (or all matching filter)">All</button>
       <button class="btn-sm" id="btn-none" onclick="selectNoneVisible()" title="Deselect all (or all matching filter)">None</button>
       <button class="btn-sm" onclick="invertSelection()">Invert</button>
-      <button class="btn-sm" id="btn-ws" onclick="toggleIgnoreWhitespace()" title="Hide lines that only change whitespace">±ws</button>
+      <button class="btn-sm" id="btn-ws" onclick="toggleIgnoreWhitespace()" title="Hide whitespace-only changes (display only)">±ws</button>
     </div>
     <div class="search-area">
       <div class="search-row" id="search-row">
@@ -765,50 +767,73 @@ const CORS_PROXIES = [
   },
 ];
 
+// Reject HTML, JSON errors and other non-diff proxy responses before accepting
+// a proxy result. A successful HTTP status alone is not evidence of a diff.
+function validateDiffResponse(text) {
+  if (typeof text !== 'string' || !text.trim()) throw new Error('Empty diff response');
+  if (!text.startsWith('diff --git ')) throw new Error('Response is not a Git diff');
+  return text;
+}
+
 async function fetchWithProxyFallback(targetUrl) {
   let lastErr;
+  // The GitHub REST API supports CORS and the diff media type. Prefer it
+  // over third-party services, but retain the raw compare URL fallbacks.
+  try {
+    const apiUrl = targetUrl.replace('https://github.com/', 'https://api.github.com/repos/').slice(0, -5);
+    setStatus('Trying GitHub API…');
+    const res = await fetch(apiUrl, {
+      headers: { Accept: 'application/vnd.github.diff' },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return validateDiffResponse(await res.text());
+  } catch(e) {
+    lastErr = e;
+  }
+
   for (let i = 0; i < CORS_PROXIES.length; i++) {
     const proxy = CORS_PROXIES[i];
-    const proxyUrl = proxy.build(targetUrl);
     setStatus(`Trying proxy ${i + 1}/${CORS_PROXIES.length} (${proxy.name})…`);
-    console.log(`[DiffScope] Trying proxy: ${proxy.name} →`, proxyUrl);
     try {
-      const res = await fetch(proxyUrl, { signal: AbortSignal.timeout(proxy.timeout) });
-      if (res.ok) {
-        const text = await res.text();
-        if (proxy.parseJson || (text.trimStart().startsWith('{') && text.includes('"contents"'))) {
-          try {
-            const j = JSON.parse(text);
-            if (typeof j.contents === 'string' && j.contents.length > 0) {
-              console.log(`[DiffScope] Success via ${proxy.name} (JSON envelope)`);
-              return j.contents;
-            }
-          } catch(e) { /* fall through to plain text */ }
-        }
-        if (!text || text.trim().length === 0) throw new Error('Empty response');
-        console.log(`[DiffScope] Success via ${proxy.name}`);
-        return text;
+      const res = await fetch(proxy.build(targetUrl), { signal: AbortSignal.timeout(proxy.timeout) });
+      if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
+      let text = await res.text();
+      if (proxy.parseJson) {
+        const envelope = JSON.parse(text);
+        const status = envelope.status?.http_code;
+        if (status && (status < 200 || status >= 300)) throw new Error('Upstream HTTP ' + status);
+        text = envelope.contents;
       }
-      lastErr = new Error(`HTTP ${res.status} ${res.statusText}`);
-      console.warn(`[DiffScope] ${proxy.name} returned ${res.status}`);
+      return validateDiffResponse(text);
     } catch(e) {
       lastErr = e;
       console.warn(`[DiffScope] ${proxy.name} failed:`, e.message);
     }
   }
-  throw new Error(`All ${CORS_PROXIES.length} proxies failed. Last: ${lastErr?.message}`);
+  throw new Error(`GitHub API and all proxies failed. Last: ${lastErr?.message}`);
 }
 
 // ── URL normalisation ──────────────────────────────────────────────────────
 function normaliseUrl(raw) {
   raw = raw.trim();
-  if (raw.startsWith('http')) {
-    if (!raw.endsWith('.diff')) raw += '.diff';
-    return raw;
+  if (!raw) return null;
+  if (!/^https?:\/\//i.test(raw)) {
+    const m = raw.match(/^([^/]+\/[^/]+)\/(?:compare\/)?(.+)$/);
+    if (!m) return null;
+    raw = `https://github.com/${m[1]}/compare/${m[2]}`;
   }
-  const m = raw.match(/^([^/]+\/[^/]+)\/(.+)$/);
-  if (m) return `https://github.com/${m[1]}/compare/${m[2]}.diff`;
-  return null;
+  try {
+    const url = new URL(raw);
+    if (url.hostname !== 'github.com' || url.username || url.password || url.port) return null;
+    const m = url.pathname.match(/^\/([\w.-]+)\/([\w.-]+)\/compare\/(.+)$/);
+    if (!m) return null;
+    const range = m[3].replace(/\/$/, '').replace(/\.(diff|patch)$/, '');
+    if (!range.includes('...') || !range.split('...').every(Boolean) || range.split('...').length !== 2) return null;
+    return `https://github.com/${m[1]}/${m[2]}/compare/${range}.diff`;
+  } catch(e) {
+    return null;
+  }
 }
 
 // ── Example loader ─────────────────────────────────────────────────────────
@@ -826,10 +851,12 @@ function setStatus(msg, type = '') {
 function setLoading(v) {
   document.getElementById('spinner').classList.toggle('active', v);
   document.getElementById('load-btn').disabled = v;
+  document.getElementById('open-btn').disabled = v;
 }
 
 // ── Load diff ──────────────────────────────────────────────────────────────
 async function loadDiff() {
+  if (document.getElementById('load-btn').disabled) return;
   const raw = document.getElementById('url-input').value;
   const url = normaliseUrl(raw);
   if (!url) { setStatus('Invalid URL. Try: https://github.com/owner/repo/compare/v1...v2.diff', 'err'); return; }
@@ -851,38 +878,59 @@ async function loadDiff() {
   }
 }
 
+async function loadLocalDiff(input) {
+  const file = input.files[0];
+  input.value = '';
+  if (!file || document.getElementById('load-btn').disabled) return;
+  setLoading(true);
+  clearUI();
+  try {
+    parseDiff(await file.text());
+    setStatus(`Loaded ${parsedFiles.length} file(s) from ${file.name}.`, 'ok');
+  } catch(e) {
+    setStatus('Error: ' + e.message, 'err');
+    showEmptyState('Could not load diff', e.message);
+  } finally {
+    setLoading(false);
+  }
+}
+
 // ── Parse unified diff ─────────────────────────────────────────────────────
 function parseDiff(text) {
+  validateDiffResponse(text);
+  // Preserve CR characters in source lines. Ignore only the final split sentinel.
   const lines = text.split('\n');
+  if (lines[lines.length - 1] === '') lines.pop();
   parsedFiles = [];
   let current = null;
-  let oldLine = 0, newLine = 0;
+  let inHunk = false;
 
   for (const raw of lines) {
     if (raw.startsWith('diff --git ')) {
       if (current) parsedFiles.push(current);
-      const m = raw.match(/diff --git a\/(.*) b\/(.*)/);
+      const m = raw.match(/^diff --git a\/(.*) b\/(.*)$/);
       const path = m ? m[2] : raw.slice(11);
       current = { path, status: 'M', addCount: 0, delCount: 0, rawLines: [raw] };
-      oldLine = 0; newLine = 0;
+      inHunk = false;
     } else if (current) {
       current.rawLines.push(raw);
-      if (raw.startsWith('new file')) { current.status = 'A'; }
-      else if (raw.startsWith('deleted file')) { current.status = 'D'; }
-      else if (raw.startsWith('rename ')) { current.status = 'R'; }
-      else if (raw.startsWith('@@ ')) {
-        const m = raw.match(/@@ -(\d+)(?:,\d+)? \+(\d+)/);
-        if (m) { oldLine = parseInt(m[1]); newLine = parseInt(m[2]); }
-      } else if (raw.startsWith('+') && !raw.startsWith('+++')) {
-        current.addCount++;
-      } else if (raw.startsWith('-') && !raw.startsWith('---')) {
-        current.delCount++;
-      }
+      if (raw.startsWith('@@ ')) inHunk = true;
+      else if (inHunk) {
+        if (raw.startsWith('+')) current.addCount++;
+        else if (raw.startsWith('-')) current.delCount++;
+      } else if (raw.startsWith('new file ')) current.status = 'A';
+      else if (raw.startsWith('deleted file ')) current.status = 'D';
+      else if (raw.startsWith('rename to ')) {
+        current.status = 'R';
+        current.path = raw.slice(10);
+      } else if (raw.startsWith('+++ b/')) current.path = raw.slice(6).replace(/\t$/, '');
+      else if (raw.startsWith('--- a/') && current.status === 'D') current.path = raw.slice(6).replace(/\t$/, '');
     }
   }
   if (current) parsedFiles.push(current);
 
   selected = new Set(parsedFiles.map(f => f.path));
+  updateSearchMeta();
   renderSidebar();
   renderDiff();
 }
@@ -893,6 +941,7 @@ function clearUI() {
   selected = new Set();
   document.getElementById('file-list').innerHTML = '';
   document.getElementById('file-count').textContent = '0';
+  updateSearchMeta();
   document.getElementById('diff-output').innerHTML = '<div class="empty-state" id="empty-state"><div class="empty-icon">⏳</div><div class="empty-title">Loading…</div></div>';
   document.getElementById('diff-toolbar').style.display = 'none';
 }
@@ -975,7 +1024,8 @@ function toggleFile(path, on) {
 function visibleFiles() {
   const text = regexMode ? filterText : filterText.toLowerCase();
   const pattern = buildSearchPattern(text);
-  if (!text || !pattern) return parsedFiles;
+  if (!text) return parsedFiles;
+  if (!pattern) return [];
   return parsedFiles.filter(f => pattern.test(f.path));
 }
 
@@ -1020,13 +1070,15 @@ function whitespaceOnlyIndices(rawLines) {
   const skip = new Set();
   let i = 0;
 
-  function isDel(l) { return l && l.startsWith('-') && !l.startsWith('---'); }
-  function isAdd(l) { return l && l.startsWith('+') && !l.startsWith('+++'); }
+  let inHunk = false;
+  function isDel(l) { return l && l.startsWith('-'); }
+  function isAdd(l) { return l && l.startsWith('+'); }
   function isBlank(l) { return l.slice(1).replace(/[\s\u00a0\u200b]+/g, '') === ''; }
 
   while (i < rawLines.length) {
     const line = rawLines[i];
-    if (isDel(line) || isAdd(line)) {
+    if (line.startsWith('@@ ')) inHunk = true;
+    if (inHunk && (isDel(line) || isAdd(line))) {
       const delStart = i;
       while (i < rawLines.length && isDel(rawLines[i])) i++;
       const addStart = i;
@@ -1056,11 +1108,6 @@ function whitespaceOnlyIndices(rawLines) {
     }
   }
   return skip;
-}
-
-function filterWhitespaceLines(rawLines) {
-  const skip = whitespaceOnlyIndices(rawLines);
-  return rawLines.filter((_, i) => !skip.has(i));
 }
 
 function filterFiles() {
@@ -1171,8 +1218,8 @@ function buildFileBlock(f) {
   let oldLine = 0, newLine = 0;
   let inHeader = true;
 
-  const linesToRender = ignoreWhitespace ? filterWhitespaceLines(f.rawLines) : f.rawLines;
-  for (const raw of linesToRender) {
+  const skip = ignoreWhitespace ? whitespaceOnlyIndices(f.rawLines) : new Set();
+  for (const [i, raw] of f.rawLines.entries()) {
     if (raw.startsWith('@@ ')) {
       inHeader = false;
       const m = raw.match(/@@ -(\d+)(?:,\d+)? \+(\d+)/);
@@ -1182,13 +1229,17 @@ function buildFileBlock(f) {
     }
     if (inHeader) continue;
 
-    if (raw.startsWith('+') && !raw.startsWith('+++')) {
-      lines.appendChild(makeLine('add', newLine++, raw));
-    } else if (raw.startsWith('-') && !raw.startsWith('---')) {
-      lines.appendChild(makeLine('del', oldLine++, raw));
-    } else if (!raw.startsWith('---') && !raw.startsWith('+++') && !raw.startsWith('\\')) {
-      lines.appendChild(makeLine('ctx', `${oldLine++}`, raw));
+    if (raw.startsWith('+')) {
+      if (!skip.has(i)) lines.appendChild(makeLine('add', newLine, raw));
       newLine++;
+    } else if (raw.startsWith('-')) {
+      if (!skip.has(i)) lines.appendChild(makeLine('del', oldLine, raw));
+      oldLine++;
+    } else if (raw.startsWith(' ')) {
+      lines.appendChild(makeLine('ctx', oldLine++, raw));
+      newLine++;
+    } else if (raw.startsWith('\\')) {
+      lines.appendChild(makeLine('ctx', '', raw));
     }
   }
 
@@ -1213,17 +1264,19 @@ function pathHtml(path) {
 }
 
 // ── Copy filtered diff ─────────────────────────────────────────────────────
-function copyFilteredDiff() {
+async function copyFilteredDiff() {
   const shown = parsedFiles.filter(f => selected.has(f.path));
-  const text = shown.map(f => {
-    const lines = ignoreWhitespace ? filterWhitespaceLines(f.rawLines) : f.rawLines;
-    return lines.join('\n');
-  }).join('\n');
-  navigator.clipboard.writeText(text).then(() => {
+  // Whitespace hiding is visual only. Removing hunk lines without rewriting
+  // their ranges creates invalid patches, so export complete selected files.
+  const text = shown.map(f => f.rawLines.join('\n') + '\n').join('');
+  try {
+    await navigator.clipboard.writeText(text);
     const btn = document.querySelector('.copy-btn');
     btn.textContent = '✓ Copied!';
     setTimeout(() => btn.textContent = '⎘ Copy filtered diff', 2000);
-  });
+  } catch(e) {
+    setStatus('Could not copy diff: ' + e.message, 'err');
+  }
 }
 
 // ── Utilities ──────────────────────────────────────────────────────────────
@@ -1262,8 +1315,9 @@ function globToRegex(pattern) {
   while (i < pattern.length) {
     const c = pattern[i];
     if (c === '*' && pattern[i+1] === '*') {
-      src += '.*'; i += 2;
-      if (pattern[i] === '/') i++;
+      i += 2;
+      if (pattern[i] === '/') { src += '(?:[^/]+/)*'; i++; }
+      else src += '.*';
     } else if (c === '*') {
       src += '[^/]*'; i++;
     } else if (c === '?') {
@@ -1284,7 +1338,7 @@ function globToRegex(pattern) {
 }
 
 function escapeRe(s) {
-  return s.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 // ── Enter key on URL input ─────────────────────────────────────────────────
