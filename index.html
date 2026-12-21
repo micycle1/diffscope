@@ -750,6 +750,11 @@ let ignoreWhitespace = false;
 // preflight OPTIONS request, which most free proxies fail. Simple GET only.
 const CORS_PROXIES = [
   {
+    name: 'killcors.com',
+    timeout: 10000,
+    build: url => `https://proxy.killcors.com/?url=${encodeURIComponent(url)}`,
+  },
+  {
     name: 'allorigins/get',
     timeout: 30000,
     build: url => `https://api.allorigins.win/get?url=${encodeURIComponent(url)}`,
@@ -776,7 +781,7 @@ function validateDiffResponse(text) {
 }
 
 async function fetchWithProxyFallback(targetUrl) {
-  let lastErr;
+  const failures = [];
   // The GitHub REST API supports CORS and the diff media type. Prefer it
   // over third-party services, but retain the raw compare URL fallbacks.
   try {
@@ -789,7 +794,7 @@ async function fetchWithProxyFallback(targetUrl) {
     if (!res.ok) throw new Error('HTTP ' + res.status);
     return validateDiffResponse(await res.text());
   } catch(e) {
-    lastErr = e;
+    failures.push(`GitHub API: ${e.message}`);
   }
 
   for (let i = 0; i < CORS_PROXIES.length; i++) {
@@ -807,11 +812,11 @@ async function fetchWithProxyFallback(targetUrl) {
       }
       return validateDiffResponse(text);
     } catch(e) {
-      lastErr = e;
+      failures.push(`${proxy.name}: ${e.message}`);
       console.warn(`[DiffScope] ${proxy.name} failed:`, e.message);
     }
   }
-  throw new Error(`GitHub API and all proxies failed. Last: ${lastErr?.message}`);
+  throw new Error(`GitHub API and all ${CORS_PROXIES.length} proxies failed (${failures.join('; ')}). Try Open diff to load a downloaded Git diff.`);
 }
 
 // ── URL normalisation ──────────────────────────────────────────────────────

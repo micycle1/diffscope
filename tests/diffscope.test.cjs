@@ -60,6 +60,7 @@ test('falls back past successful HTTP responses containing errors', async () => 
   const requests = [];
   const responses = [
     '{"message":"API rate limit exceeded"}',
+    '<html>KillCORS unavailable</html>',
     JSON.stringify({contents: '<html>Bad gateway</html>', status: {http_code: 200}}),
     '<html>Blocked</html>',
     sample
@@ -69,10 +70,12 @@ test('falls back past successful HTTP responses containing errors', async () => 
     return {ok: true, text: async () => responses.shift()};
   };
   assert.equal(await context.fetchWithProxyFallback('https://github.com/o/r/compare/v1...v2.diff'), sample);
-  assert.equal(requests.length, 4);
+  assert.equal(requests.length, 5);
   assert.equal(requests[0].url, 'https://api.github.com/repos/o/r/compare/v1...v2');
   assert.equal(requests[0].options.headers.Accept, 'application/vnd.github.diff');
+  assert.equal(requests[1].url, 'https://proxy.killcors.com/?url=' + encodeURIComponent('https://github.com/o/r/compare/v1...v2.diff'));
   assert.equal(requests[1].options.headers, undefined);
+  assert.match(requests[2].url, /allorigins/);
 });
 
 test('counts header-like lines inside hunks and does not render a phantom trailing line', () => {
@@ -111,4 +114,26 @@ test('invalid regex matches no files, and globstar matches only whole directorie
   assert.equal(glob.test('src/test.txt'), true);
   assert.equal(glob.test('src/a/test.txt'), true);
   assert.equal(glob.test('src/atest.txt'), false);
+});
+
+test('returns a valid KillCORS diff after the GitHub API fails', async () => {
+  const { context } = setup();
+  const requests = [];
+  context.fetch = async (url) => {
+    requests.push(url);
+    if (requests.length === 1) throw new Error('Failed to fetch');
+    return {ok: true, text: async () => sample};
+  };
+  assert.equal(await context.fetchWithProxyFallback('https://github.com/o/r/compare/v1...v2.diff'), sample);
+  assert.equal(requests.length, 2);
+  assert.match(requests[1], /^https:\/\/proxy\.killcors\.com\//);
+});
+
+test('reports individual failures and suggests local import when every source fails', async () => {
+  const { context } = setup();
+  context.fetch = async () => { throw new Error('Failed to fetch'); };
+  await assert.rejects(context.fetchWithProxyFallback('https://github.com/o/r/compare/v1...v2.diff'), error => {
+    for (const source of ['GitHub API', 'killcors.com', 'allorigins/get', 'corsproxy.io', 'codetabs', 'Open diff']) assert.ok(error.message.includes(source));
+    return true;
+  });
 });
